@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DC Circuit Simulator — Modified Nodal Analysis (MNA)</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">MNA</div>
+      <div>
+        <h1>DC Circuit Simulator</h1>
+        <p class="subtitle">Modified Nodal Analysis (G &middot; x = z) &bull; Plain HTML/CSS/JS</p>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <label class="preset-picker">
+        <span>Preset:</span>
+        <select id="presetSelect" aria-label="Load preset circuit"></select>
+      </label>
+
+      <label class="toggle-chip" title="Automatically re-solve whenever you edit the circuit or toggle a switch">
+        <input type="checkbox" id="autoSolveToggle" checked />
+        <span>Auto-Solve</span>
+      </label>
+
+      <button id="runSolveBtn" class="btn btn-primary" title="Run Modified Nodal Analysis solver">
+        &#9654; Run / Solve
+      </button>
+
+      <button id="runTestsBtn" class="btn btn-accent" title="Run built-in verification test suite and print to console">
+        &#10003; Run Test Suite
+      </button>
+
+      <button id="clearCanvasBtn" class="btn btn-ghost" title="Clear schematic canvas">
+        Clear
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Toolbar: Component Palette & Selected Component Inspector -->
+    <aside class="sidebar-left">
+      <section class="panel-card">
+        <h2>Components</h2>
+        <div class="tool-grid" id="toolPalette">
+          <button class="tool-btn active" data-tool="select" title="Select components, edit values, or click a switch to toggle">
+            <span class="tool-icon">&#9657;</span>
+            <span class="tool-label">Select / Toggle</span>
+          </button>
+          <button class="tool-btn" data-tool="wire" title="Draw wire between grid nodes">
+            <span class="tool-icon">&#9473;</span>
+            <span class="tool-label">Wire</span>
+          </button>
+          <button class="tool-btn" data-tool="voltage_source" title="Place DC Voltage Source (+ to -)">
+            <span class="tool-icon">&#8853;</span>
+            <span class="tool-label">DC Source</span>
+          </button>
+          <button class="tool-btn" data-tool="resistor" title="Place Resistor (supports Ω, kΩ, MΩ)">
+            <span class="tool-icon">&#9107;</span>
+            <span class="tool-label">Resistor</span>
+          </button>
+          <button class="tool-btn" data-tool="switch" title="Place Toggleable Switch (Open / Closed)">
+            <span class="tool-icon">&#9093;</span>
+            <span class="tool-label">Switch</span>
+          </button>
+          <button class="tool-btn" data-tool="ground" title="Place Ground Reference (0 V)">
+            <span class="tool-icon">&#9178;</span>
+            <span class="tool-label">Ground (0V)</span>
+          </button>
+          <button class="tool-btn tool-danger" data-tool="delete" title="Click any component or wire to delete">
+            <span class="tool-icon">&#10005;</span>
+            <span class="tool-label">Delete</span>
+          </button>
+        </div>
+
+        <div class="tool-hint" id="toolHint">
+          Click a component to inspect or edit. Click a switch to toggle Open/Closed.
+        </div>
+      </section>
+
+      <section class="panel-card" id="inspectorCard">
+        <h2>Inspector</h2>
+        <div id="inspectorEmpty" class="muted-note">
+          Select any component on the grid to edit its label, value, polarity, or switch state.
+        </div>
+        <form id="inspectorForm" class="inspector-form hidden">
+          <div class="field-row">
+            <label for="propLabel">Label</label>
+            <input type="text" id="propLabel" maxlength="12" />
+          </div>
+          <div class="field-row">
+            <label>Type</label>
+            <span id="propType" class="readonly-pill">Resistor</span>
+          </div>
+          <div class="field-row" id="propValueRow">
+            <label for="propValue" id="propValueLabel">Resistance</label>
+            <input type="text" id="propValue" placeholder="e.g. 1k, 470, 2.2M" />
+            <small class="field-help" id="propValueHelp">Units: &Omega;, k&Omega;, M&Omega;, m&Omega;</small>
+          </div>
+          <div class="field-row hidden" id="propSwitchRow">
+            <label>State</label>
+            <button type="button" id="propToggleSwitchBtn" class="btn btn-secondary btn-sm">
+              Closed (0 &Omega;)
+            </button>
+          </div>
+          <div class="inspector-actions">
+            <button type="submit" id="propApplyBtn" class="btn btn-primary btn-sm">Apply</button>
+            <button type="button" id="propFlipBtn" class="btn btn-secondary btn-sm" title="Reverse terminals (+ / -)">
+              Flip Polarity
+            </button>
+            <button type="button" id="propDeleteBtn" class="btn btn-danger btn-sm">Delete</button>
+          </div>
+          <div id="inspectorError" class="inline-error hidden"></div>
+        </form>
+      </section>
+
+      <section class="panel-card shortcuts-card">
+        <h2>Quick Guide</h2>
+        <ul class="mini-list">
+          <li><strong>Place 2-pin part:</strong> Click start node, then end node (or drag).</li>
+          <li><strong>Cancel drawing:</strong> Press <kbd>Esc</kbd> or right-click.</li>
+          <li><strong>Switch:</strong> Click in Select mode to toggle Open / Closed.</li>
+          <li><strong>Delete key:</strong> Removes selected component.</li>
+        </ul>
+      </section>
+    </aside>
+
+    <!-- Center: Interactive Schematic Grid -->
+    <section class="canvas-stage">
+      <div class="canvas-toolbar">
+        <span id="canvasStatusText">Grid: 16 &times; 10 nodes &bull; Ready</span>
+        <div class="legend-pills">
+          <span class="legend-pill"><i class="dot dot-gnd"></i>GND (0 V)</span>
+          <span class="legend-pill"><i class="dot dot-node"></i>Solved Node</span>
+          <span class="legend-pill"><i class="dot dot-cur"></i>Current Flow</span>
+        </div>
+      </div>
+
+      <div id="errorBanner" class="error-banner hidden" role="alert">
+        <div class="error-banner-head">
+          <span class="error-code-badge" id="errorCodeBadge">ERROR</span>
+          <strong id="errorTitle">Circuit Error</strong>
+        </div>
+        <p id="errorMessage"></p>
+      </div>
+
+      <div id="warningBanner" class="warning-banner hidden" role="status">
+        <strong>Notice:</strong> <span id="warningText"></span>
+      </div>
+
+      <div class="svg-wrapper">
+        <svg id="schematicSvg" viewBox="0 0 800 500" preserveAspectRatio="xMidYMid meet" aria-label="Interactive DC Schematic Grid">
+          <defs>
+            <marker id="arrowCurrent" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669" />
+            </marker>
+          </defs>
+          <g id="gridLayer"></g>
+          <g id="wireLayer"></g>
+          <g id="componentLayer"></g>
+          <g id="overlayLayer"></g>
+          <g id="previewLayer"></g>
+          <g id="hitLayer"></g>
+        </svg>
+      </div>
+    </section>
+
+    <!-- Right Panel: Analysis Results, MNA Matrix, Test Suite -->
+    <aside class="sidebar-right">
+      <div class="tabs-bar" role="tablist">
+        <button class="tab-btn active" data-tab="resultsTab" role="tab">Results</button>
+        <button class="tab-btn" data-tab="matrixTab" role="tab">MNA Matrix (G&middot;x=z)</button>
+        <button class="tab-btn" data-tab="testsTab" role="tab">Test Suite <span id="testBadge" class="badge-pill hidden"></span></button>
+      </div>
+
+      <!-- Tab 1: Node Voltages & Branch Currents -->
+      <div id="resultsTab" class="tab-pane active">
+        <div class="summary-strip" id="powerSummaryStrip">
+          <div class="metric-box">
+            <span class="metric-label">Power Supplied</span>
+            <strong id="metricSupplied">—</strong>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">Power Dissipated</span>
+            <strong id="metricDissipated">—</strong>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">KCL Residual</span>
+            <strong id="metricResidual">—</strong>
+          </div>
+        </div>
+
+        <div class="result-section">
+          <h3>Node Voltages (ref GND = 0 V)</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Node</th>
+                  <th>Voltage</th>
+                  <th>Grid Pins</th>
+                </tr>
+              </thead>
+              <tbody id="nodeVoltagesBody">
+                <tr><td colspan="3" class="empty-cell">Run solver to inspect node voltages.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="result-section">
+          <h3>Branch Currents &amp; Power</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Part</th>
+                  <th>Spec</th>
+                  <th>Current</th>
+                  <th>Direction</th>
+                  <th>Power</th>
+                </tr>
+              </thead>
+              <tbody id="branchCurrentsBody">
+                <tr><td colspan="5" class="empty-cell">Run solver to inspect branch currents.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: MNA Matrix Inspector -->
+      <div id="matrixTab" class="tab-pane">
+        <div class="matrix-explainer">
+          <strong>Modified Nodal Analysis:</strong>
+          <code>[G B; B<sup>T</sup> 0] &middot; [v; i] = [0; E]</code>
+          <p>
+            Top <strong>N</strong> rows enforce KCL at each non-ground node.
+            Bottom <strong>M</strong> rows enforce KVL (<code>v<sub>+</sub> &minus; v<sub>&minus;</sub> = V<sub>s</sub></code>) for each ideal DC voltage source.
+          </p>
+        </div>
+        <div id="matrixContainer" class="matrix-container">
+          <p class="muted-note">Solve a valid circuit to inspect the assembled G&middot;x = z matrix.</p>
+        </div>
+      </div>
+
+      <!-- Tab 3: Built-In Verification Test Suite -->
+      <div id="testsTab" class="tab-pane">
+        <div class="tests-header">
+          <div>
+            <h3>Verification Test Suite</h3>
+            <p class="muted-note">Hand-calculated DC circuits &amp; topological error checks</p>
+          </div>
+          <button id="runTestsInsideBtn" class="btn btn-accent btn-sm">Run All Tests</button>
+        </div>
+        <div id="testSummaryBanner" class="test-summary hidden"></div>
+        <div id="testResultsList" class="test-results-list">
+          <p class="muted-note">Click <strong>Run Test Suite</strong> to execute all verification tests and print results to the console.</p>
+        </div>
+        <div class="console-box-wrap">
+          <div class="console-box-title">Console Output</div>
+          <pre id="testConsoleOutput" class="console-box">(Test output will appear here and in browser DevTools Console)</pre>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="solver.js"></script>
+  <script src="tests.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
