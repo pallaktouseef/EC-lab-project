@@ -1,3 +1,5 @@
+MAIN WEBSITE LINK:https://pallaktouseef.github.io/EC-lab-project/
+
 ### 1. Core Constraints & Scope
 - Strictly DC only (no AC, capacitors, or inductors).
 - Components to support in the data model and canvas:
