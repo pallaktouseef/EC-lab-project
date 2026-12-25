@@ -284,6 +284,48 @@
               : `Direct=${directShort.ok ? 'ok' : directShort.error.code}, Loop=${parallelLoop.ok ? 'ok' : parallelLoop.error.code}`
         };
       }
+    },
+
+    {
+      name: '11. Switch Series Divider: Open 0 mA, Closed 6 mA (flips while running)',
+      netlist: null,
+      runCustom() {
+        const sw = { id: 'SW1', label: 'SW1', type: 'switch', n1: 'A', n2: 'B', closed: false };
+        const netlist = {
+          components: [
+            { id: 'V1', label: 'V1', type: 'voltage_source', n1: 'A', n2: 'G', value: 12 },
+            sw,
+            { id: 'R1', label: 'R1', type: 'resistor', n1: 'B', n2: 'C', value: '1k' },
+            { id: 'R2', label: 'R2', type: 'resistor', n1: 'C', n2: 'G', value: '1k' },
+            { id: 'GND1', label: 'GND1', type: 'ground', n1: 'G' }
+          ]
+        };
+
+        const openRes = Solver.solveCircuit(netlist);
+        if (!openRes.ok) return { pass: false, detail: 'Open switch solve failed: ' + openRes.error.message };
+
+        // Flip closed while running
+        sw.closed = true;
+        const closedRes = Solver.solveCircuit(netlist);
+        if (!closedRes.ok) return { pass: false, detail: 'Closed switch solve failed: ' + closedRes.error.message };
+
+        // Flip open again while running
+        sw.closed = false;
+        const reopenedRes = Solver.solveCircuit(netlist);
+        if (!reopenedRes.ok) return { pass: false, detail: 'Re-opened switch solve failed: ' + reopenedRes.error.message };
+
+        return evaluateChecks([
+          { label: 'Open: I(SW1)', expected: 0, actual: findBranch(openRes, 'SW1').currentMagnitude, unit: 'A' },
+          { label: 'Open: I(R1)', expected: 0, actual: findBranch(openRes, 'R1').currentMagnitude, unit: 'A' },
+          { label: 'Open: V(C)', expected: 0, actual: openRes.nodeVoltages[openRes.terminalToNode['C']], unit: 'V' },
+          { label: 'Closed: I(SW1)', expected: 0.006, actual: findBranch(closedRes, 'SW1').currentMagnitude, unit: 'A' },
+          { label: 'Closed: I(R1)', expected: 0.006, actual: findBranch(closedRes, 'R1').currentMagnitude, unit: 'A' },
+          { label: 'Closed: I(R2)', expected: 0.006, actual: findBranch(closedRes, 'R2').currentMagnitude, unit: 'A' },
+          { label: 'Closed: V(C)', expected: 6, actual: closedRes.nodeVoltages[closedRes.terminalToNode['C']], unit: 'V' },
+          { label: 'Re-opened: I(SW1)', expected: 0, actual: findBranch(reopenedRes, 'SW1').currentMagnitude, unit: 'A' },
+          { label: 'Re-opened: I(R1)', expected: 0, actual: findBranch(reopenedRes, 'R1').currentMagnitude, unit: 'A' }
+        ]);
+      }
     }
   ];
 

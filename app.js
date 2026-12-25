@@ -20,10 +20,10 @@
   // --------------------------------------------------------------------------
   const PRESETS = [
     {
-      name: '1. Series Divider: 12 V + two 1 kΩ (6 mA)',
+      name: '1. Series Divider + Switch: 12 V + two 1 kΩ (0 / 6 mA)',
       components: [
         { id: 'c1', label: 'V1', type: 'voltage_source', n1: '3,2', n2: '3,6', value: 12 },
-        { id: 'c2', label: 'W1', type: 'wire', n1: '3,2', n2: '6,2' },
+        { id: 'c2', label: 'SW1', type: 'switch', n1: '3,2', n2: '6,2', closed: true },
         { id: 'c3', label: 'R1', type: 'resistor', n1: '6,2', n2: '10,2', value: 1000 },
         { id: 'c4', label: 'W2', type: 'wire', n1: '10,2', n2: '12,2' },
         { id: 'c5', label: 'R2', type: 'resistor', n1: '12,2', n2: '12,6', value: 1000 },
@@ -101,12 +101,22 @@
   const state = {
     components: [],
     selectedId: null,
-    activeTool: 'select', // select | wire | voltage_source | resistor | switch | ground | delete
+    activeTool: 'select', // select | wire | voltage_source | resistor | switch | ground | rotate | delete
     pendingStart: null,   // "x,y" while placing a 2-terminal part
     hoverGrid: null,      // "x,y"
     isDragging: false,
     dragStartGrid: null,
+    rotatePivot: null,    // { id, cx, cy } stable pivot for odd-length 2-pin rotation
+    rotateAnchors: {},    // { [compId]: { n1: string|null, n2: string|null } }
+    lastNetlist: null,
     lastResult: null,
+    animSegments: [],     // [{ id, x1, y1, x2, y2, len, current, speed, offset, skipCenterRadius? }]
+    animRafId: null,
+    lastAnimTime: 0,
+    checkTargets: [],
+    checkCorrect: 0,
+    checkTotal: 0,
+    checkHistory: [],
     nextIdNum: 100,
     counters: {
       voltage_source: 1,
@@ -124,6 +134,7 @@
   const gridLayer = document.getElementById('gridLayer');
   const wireLayer = document.getElementById('wireLayer');
   const componentLayer = document.getElementById('componentLayer');
+  const currentDotsLayer = document.getElementById('currentDotsLayer');
   const overlayLayer = document.getElementById('overlayLayer');
   const previewLayer = document.getElementById('previewLayer');
   const hitLayer = document.getElementById('hitLayer');
@@ -138,6 +149,7 @@
   const toolPalette = document.getElementById('toolPalette');
   const toolHint = document.getElementById('toolHint');
   const canvasStatusText = document.getElementById('canvasStatusText');
+  const quickFlipSwitchBtn = document.getElementById('quickFlipSwitchBtn');
 
   const errorBanner = document.getElementById('errorBanner');
   const errorCodeBadge = document.getElementById('errorCodeBadge');
@@ -156,6 +168,7 @@
   const propValueHelp = document.getElementById('propValueHelp');
   const propSwitchRow = document.getElementById('propSwitchRow');
   const propToggleSwitchBtn = document.getElementById('propToggleSwitchBtn');
+  const propRotateBtn = document.getElementById('propRotateBtn');
   const propFlipBtn = document.getElementById('propFlipBtn');
   const propDeleteBtn = document.getElementById('propDeleteBtn');
   const inspectorError = document.getElementById('inspectorError');
@@ -170,6 +183,17 @@
   const testSummaryBanner = document.getElementById('testSummaryBanner');
   const testConsoleOutput = document.getElementById('testConsoleOutput');
   const testBadge = document.getElementById('testBadge');
+
+  const hideLiveLabelsToggle = document.getElementById('hideLiveLabelsToggle');
+  const checkAnswerForm = document.getElementById('checkAnswerForm');
+  const checkTargetSelect = document.getElementById('checkTargetSelect');
+  const checkAnswerInput = document.getElementById('checkAnswerInput');
+  const checkUnitHint = document.getElementById('checkUnitHint');
+  const checkNextBtn = document.getElementById('checkNextBtn');
+  const checkRevealBtn = document.getElementById('checkRevealBtn');
+  const checkFeedback = document.getElementById('checkFeedback');
+  const checkScoreBadge = document.getElementById('checkScoreBadge');
+  const checkHistoryList = document.getElementById('checkHistoryList');
 
   // --------------------------------------------------------------------------
   // Coordinate & SVG Helpers
@@ -335,17 +359,379 @@
   }
 
   function deleteComponent(id) {
-    state.components = state.components.filter((c) => c.id !== id);
+    state.components = state.components.filter((c) => c.id !== id && c.autoFor !== id);
+    delete state.rotateAnchors[id];
     if (state.selectedId === id) state.selectedId = null;
+    if (state.rotatePivot && state.rotatePivot.id === id) state.rotatePivot = null;
     onCircuitChanged();
+  }
+
+  function pointOnOrthogonalSegmentInterior(pt, a, b) {
+    if (a.x === b.x && pt.x === a.x) {
+      return pt.y > Math.min(a.y, b.y) && pt.y < Math.max(a.y, b.y);
+    }
+    if (a.y === b.y && pt.y === a.y) {
+      return pt.x > Math.min(a.x, b.x) && pt.x < Math.max(a.x, b.x);
+    }
+    return false;
+  }
+
+  function pointOnAnySegment(pt, a, b, includeEnds) {
+    const cross = (pt.x - a.x) * (b.y - a.y) - (pt.y - a.y) * (b.x - a.x);
+    if (cross !== 0) return false;
+    const minX = Math.min(a.x, b.x);
+    const maxX = Math.max(a.x, b.x);
+    const minY = Math.min(a.y, b.y);
+    const maxY = Math.max(a.y, b.y);
+    if (includeEnds) {
+      return pt.x >= minX && pt.x <= maxX && pt.y >= minY && pt.y <= maxY;
+    }
+    return (
+      pt.x >= minX &&
+      pt.x <= maxX &&
+      pt.y >= minY &&
+      pt.y <= maxY &&
+      !(pt.x === a.x && pt.y === a.y) &&
+      !(pt.x === b.x && pt.y === b.y)
+    );
+  }
+
+  function hasOtherComponentAt(key, excludeId) {
+    const pt = parseCoord(key);
+    for (const c of state.components) {
+      if (c.id === excludeId || c.autoFor === excludeId) continue;
+      if (c.n1 === key || c.n2 === key) return true;
+      if (c.type === 'wire' && c.n2) {
+        if (pointOnOrthogonalSegmentInterior(pt, parseCoord(c.n1), parseCoord(c.n2))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function orthogonalSegmentsOverlap(a1, a2, b1, b2) {
+    if (a1.x === a2.x && b1.x === b2.x && a1.x === b1.x) {
+      const aMin = Math.min(a1.y, a2.y);
+      const aMax = Math.max(a1.y, a2.y);
+      const bMin = Math.min(b1.y, b2.y);
+      const bMax = Math.max(b1.y, b2.y);
+      return Math.min(aMax, bMax) > Math.max(aMin, bMin);
+    }
+    if (a1.y === a2.y && b1.y === b2.y && a1.y === b1.y) {
+      const aMin = Math.min(a1.x, a2.x);
+      const aMax = Math.max(a1.x, a2.x);
+      const bMin = Math.min(b1.x, b2.x);
+      const bMax = Math.max(b1.x, b2.x);
+      return Math.min(aMax, bMax) > Math.max(aMin, bMin);
+    }
+    return false;
+  }
+
+  function compressPolyline(pts) {
+    const out = [pts[0]];
+    for (let i = 1; i < pts.length; i++) {
+      const prev = out[out.length - 1];
+      if (pts[i].x === prev.x && pts[i].y === prev.y) continue;
+      if (out.length >= 2) {
+        const pp = out[out.length - 2];
+        if ((pp.x === prev.x && prev.x === pts[i].x) || (pp.y === prev.y && prev.y === pts[i].y)) {
+          out[out.length - 1] = pts[i];
+          continue;
+        }
+      }
+      out.push(pts[i]);
+    }
+    return out;
+  }
+
+  function routeAutoWire(compId, anchorKey, newKey, compN1, compN2, otherAnchorKey) {
+    if (anchorKey === newKey) return [];
+    const a = parseCoord(anchorKey);
+    const b = parseCoord(newKey);
+    const c1 = parseCoord(compN1);
+    const c2 = parseCoord(compN2);
+    const otherA = otherAnchorKey ? parseCoord(otherAnchorKey) : null;
+
+    const candidates = [];
+    if (a.x === b.x || a.y === b.y) {
+      candidates.push([a, b]);
+      // Offset detours around straight path in case comp lies between a and b
+      for (const delta of [-1, 1, -2, 2]) {
+        if (a.x === b.x) {
+          const x = a.x + delta;
+          if (x >= 0 && x < GRID_COLS) candidates.push([a, { x, y: a.y }, { x, y: b.y }, b]);
+        } else {
+          const y = a.y + delta;
+          if (y >= 0 && y < GRID_ROWS) candidates.push([a, { x: a.x, y }, { x: b.x, y }, b]);
+        }
+      }
+    } else {
+      // L-shaped paths
+      candidates.push([a, { x: b.x, y: a.y }, b]);
+      candidates.push([a, { x: a.x, y: b.y }, b]);
+      // 1-cell outside doglegs to avoid overlapping nearby rails/components
+      for (const delta of [-1, 1]) {
+        const xOff = a.x + delta;
+        if (xOff >= 0 && xOff < GRID_COLS) {
+          candidates.push([a, { x: xOff, y: a.y }, { x: xOff, y: b.y }, b]);
+        }
+        const yOff = a.y + delta;
+        if (yOff >= 0 && yOff < GRID_ROWS) {
+          candidates.push([a, { x: a.x, y: yOff }, { x: b.x, y: yOff }, b]);
+        }
+      }
+    }
+
+    const otherComps = state.components.filter((c) => c.id !== compId && c.autoFor !== compId && c.n2);
+    const otherEnd = newKey === compN1 ? c2 : c1;
+
+    let bestPts = candidates[0];
+    let bestScore = Infinity;
+
+    for (const rawPts of candidates) {
+      const pts = compressPolyline(rawPts);
+      let score = pts.length * 4;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const p1 = pts[i];
+        const p2 = pts[i + 1];
+        score += Math.abs(p2.x - p1.x) + Math.abs(p2.y - p1.y);
+
+        // Strongly avoid touching the other end of the rotated component (would short it!)
+        if (pointOnAnySegment(otherEnd, p1, p2, true)) score += 2000;
+        // Avoid touching the other anchor (would short both sides together!)
+        if (otherA && pointOnAnySegment(otherA, p1, p2, true)) score += 2000;
+        // Avoid overlapping or crossing the rotated component's body
+        if (orthogonalSegmentsOverlap(p1, p2, c1, c2)) score += 800;
+        const midC = { x: (c1.x + c2.x) / 2, y: (c1.y + c2.y) / 2 };
+        if (pointOnAnySegment(midC, p1, p2, false)) score += 500;
+
+        // Prefer not running on top of existing non-wire components or unrelated wires
+        for (const oc of otherComps) {
+          const o1 = parseCoord(oc.n1);
+          const o2 = parseCoord(oc.n2);
+          if (orthogonalSegmentsOverlap(p1, p2, o1, o2)) {
+            score += oc.type === 'wire' ? 120 : 400;
+          }
+          // Avoid hitting an unrelated terminal in the middle of our connector wire
+          const o1Key = oc.n1;
+          const o2Key = oc.n2;
+          if (o1Key !== anchorKey && o1Key !== newKey && pointOnAnySegment(o1, p1, p2, false)) {
+            score += 350;
+          }
+          if (o2Key !== anchorKey && o2Key !== newKey && pointOnAnySegment(o2, p1, p2, false)) {
+            score += 350;
+          }
+        }
+      }
+
+      if (score < bestScore) {
+        bestScore = score;
+        bestPts = pts;
+      }
+    }
+
+    const segments = [];
+    for (let i = 0; i < bestPts.length - 1; i++) {
+      const n1 = `${bestPts[i].x},${bestPts[i].y}`;
+      const n2 = `${bestPts[i + 1].x},${bestPts[i + 1].y}`;
+      if (n1 === n2) continue;
+      segments.push({ n1, n2 });
+    }
+    return segments;
+  }
+
+  function addAutoWireSegments(compId, endName, segments) {
+    for (const seg of segments) {
+      const dup = state.components.some(
+        (c) =>
+          c.type === 'wire' &&
+          ((c.n1 === seg.n1 && c.n2 === seg.n2) || (c.n1 === seg.n2 && c.n2 === seg.n1))
+      );
+      if (dup) continue;
+      state.components.push({
+        id: 'c_' + (++state.nextIdNum),
+        label: nextLabel('wire'),
+        type: 'wire',
+        n1: seg.n1,
+        n2: seg.n2,
+        autoFor: compId,
+        autoEnd: endName
+      });
+    }
+  }
+
+  function rotateComponent(id, direction = 1) {
+    const comp = state.components.find((c) => c.id === id);
+    if (!comp) return false;
+
+    state.selectedId = comp.id;
+
+    if (comp.type === 'ground') {
+      const current = ((comp.rotation || 0) % 360 + 360) % 360;
+      comp.rotation = (current + direction * 90 + 360) % 360;
+      onCircuitChanged();
+      return true;
+    }
+
+    if (!comp.n2) return false;
+
+    const p1 = parseCoord(comp.n1);
+    const p2 = parseCoord(comp.n2);
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+
+    let cx;
+    let cy;
+    let usingPivot = false;
+
+    if ((dx + dy) % 2 === 0) {
+      // Exact rotation around midpoint yields integer coordinates for even Manhattan length
+      cx = (p1.x + p2.x) / 2;
+      cy = (p1.y + p2.y) / 2;
+      state.rotatePivot = null;
+    } else {
+      // Odd Manhattan length: reuse a stable integer pivot so 4 rotations return exactly
+      if (state.rotatePivot && state.rotatePivot.id === comp.id) {
+        cx = state.rotatePivot.cx;
+        cy = state.rotatePivot.cy;
+      } else {
+        cx = Math.round((p1.x + p2.x) / 2);
+        cy = Math.round((p1.y + p2.y) / 2);
+        state.rotatePivot = { id: comp.id, cx, cy };
+      }
+      usingPivot = true;
+    }
+
+    // 90° rotation in screen coordinates (x right, y down):
+    //   CW  (+1): (vx, vy) -> (-vy,  vx)
+    //   CCW (-1): (vx, vy) -> ( vy, -vx)
+    const rotPt = (pt) => {
+      const vx = pt.x - cx;
+      const vy = pt.y - cy;
+      return {
+        x: Math.round(cx + (direction >= 0 ? -vy : vy)),
+        y: Math.round(cy + (direction >= 0 ? vx : -vx))
+      };
+    };
+
+    let np1 = rotPt(p1);
+    let np2 = rotPt(p2);
+
+    const spanX = Math.abs(np2.x - np1.x);
+    const spanY = Math.abs(np2.y - np1.y);
+    if (spanX > GRID_COLS - 1 || spanY > GRID_ROWS - 1) {
+      updateInspector();
+      inspectorError.textContent = `Cannot rotate "${comp.label}": span exceeds the ${GRID_COLS}×${GRID_ROWS} grid bounds.`;
+      inspectorError.classList.remove('hidden');
+      renderSchematic();
+      return false;
+    }
+
+    // Shift into grid bounds if rotation pushed an endpoint off-grid
+    const minX = Math.min(np1.x, np2.x);
+    const maxX = Math.max(np1.x, np2.x);
+    const minY = Math.min(np1.y, np2.y);
+    const maxY = Math.max(np1.y, np2.y);
+
+    let shiftX = 0;
+    let shiftY = 0;
+    if (minX < 0) shiftX = -minX;
+    else if (maxX >= GRID_COLS) shiftX = GRID_COLS - 1 - maxX;
+
+    if (minY < 0) shiftY = -minY;
+    else if (maxY >= GRID_ROWS) shiftY = GRID_ROWS - 1 - maxY;
+
+    np1 = { x: np1.x + shiftX, y: np1.y + shiftY };
+    np2 = { x: np2.x + shiftX, y: np2.y + shiftY };
+
+    if (usingPivot && (shiftX !== 0 || shiftY !== 0) && state.rotatePivot) {
+      state.rotatePivot.cx += shiftX;
+      state.rotatePivot.cy += shiftY;
+    }
+
+    const newN1 = `${np1.x},${np1.y}`;
+    const newN2 = `${np2.x},${np2.y}`;
+
+    // Preserve connections with clean orthogonal auto-wires for non-wire components
+    // (or any component that had other parts connected to its original terminals)
+    let saved = state.rotateAnchors[comp.id];
+    if (!saved) {
+      saved = {
+        n1: hasOtherComponentAt(comp.n1, comp.id) ? comp.n1 : null,
+        n2: hasOtherComponentAt(comp.n2, comp.id) ? comp.n2 : null
+      };
+      if (saved.n1 || saved.n2) {
+        state.rotateAnchors[comp.id] = saved;
+      }
+    } else {
+      // Drop any saved anchor whose original junction no longer has another component
+      if (saved.n1 && !hasOtherComponentAt(saved.n1, comp.id)) saved.n1 = null;
+      if (saved.n2 && !hasOtherComponentAt(saved.n2, comp.id)) saved.n2 = null;
+    }
+
+    // Remove previous auto-generated connector wires for this component before re-routing
+    state.components = state.components.filter((c) => c.autoFor !== comp.id);
+
+    comp.n1 = newN1;
+    comp.n2 = newN2;
+
+    if (comp.type !== 'wire' && saved && (saved.n1 || saved.n2)) {
+      const exactMatch = newN1 === saved.n1 && newN2 === saved.n2;
+      const flippedMatch = Boolean(saved.n1 && saved.n2 && newN1 === saved.n2 && newN2 === saved.n1);
+
+      if (exactMatch) {
+        // Returned to original position — no jumper wires needed
+        delete state.rotateAnchors[comp.id];
+      } else if (!flippedMatch) {
+        // Route orthogonal connector wires from each surviving anchor to its new terminal
+        if (saved.n1 && newN1 !== saved.n1 && newN1 !== saved.n2) {
+          const segs1 = routeAutoWire(comp.id, saved.n1, newN1, newN1, newN2, saved.n2);
+          addAutoWireSegments(comp.id, 'n1', segs1);
+        }
+        if (saved.n2 && newN2 !== saved.n2 && newN2 !== saved.n1) {
+          const segs2 = routeAutoWire(comp.id, saved.n2, newN2, newN1, newN2, saved.n1);
+          addAutoWireSegments(comp.id, 'n2', segs2);
+        }
+      }
+    }
+
+    onCircuitChanged();
+    return true;
+  }
+
+  function getTargetSwitch() {
+    const selected = state.components.find((c) => c.id === state.selectedId && c.type === 'switch');
+    if (selected) return selected;
+    return state.components.find((c) => c.type === 'switch') || null;
+  }
+
+  function updateQuickSwitchButton() {
+    if (!quickFlipSwitchBtn) return;
+    const sw = getTargetSwitch();
+    if (!sw) {
+      quickFlipSwitchBtn.classList.add('hidden');
+      return;
+    }
+    quickFlipSwitchBtn.classList.remove('hidden', 'sw-open', 'sw-closed');
+    if (sw.closed) {
+      quickFlipSwitchBtn.classList.add('sw-closed');
+      quickFlipSwitchBtn.textContent = `Flip ${sw.label}: CLOSED → Open`;
+    } else {
+      quickFlipSwitchBtn.classList.add('sw-open');
+      quickFlipSwitchBtn.textContent = `Flip ${sw.label}: OPEN (0 mA) → Close`;
+    }
   }
 
   function onCircuitChanged() {
     updateInspector();
+    updateQuickSwitchButton();
     if (autoSolveToggle.checked) {
       runSolver();
     } else {
+      state.lastNetlist = null;
       state.lastResult = null;
+      updateAnimationSegments(null, null);
       clearResultsView();
       renderSchematic();
     }
@@ -357,12 +743,15 @@
   function runSolver() {
     const netlist = buildNetlistFromSchematic();
     const res = Solver.solveCircuit(netlist);
+    state.lastNetlist = netlist;
     state.lastResult = res;
 
     renderErrorAndWarnings(res);
     renderResultsTables(res);
     renderMnaMatrix(res);
+    refreshCheckTargets(res);
     renderSchematic();
+    updateAnimationSegments(res, netlist);
   }
 
   function clearResultsView() {
@@ -374,6 +763,7 @@
     nodeVoltagesBody.innerHTML = '<tr><td colspan="3" class="empty-cell">Click Run / Solve to compute node voltages.</td></tr>';
     branchCurrentsBody.innerHTML = '<tr><td colspan="5" class="empty-cell">Click Run / Solve to compute branch currents.</td></tr>';
     matrixContainer.innerHTML = '<p class="muted-note">Solve a valid circuit to inspect the assembled G&middot;x = z matrix.</p>';
+    refreshCheckTargets(null);
   }
 
   function renderErrorAndWarnings(res) {
@@ -647,8 +1037,8 @@
       }
     }
 
-    // Draw Solved Node Voltage Badges
-    if (state.lastResult && state.lastResult.ok) {
+    // Draw Solved Node Voltage Badges (hidden during Check Answer practice mode)
+    if (state.lastResult && state.lastResult.ok && !(hideLiveLabelsToggle && hideLiveLabelsToggle.checked)) {
       drawSolvedNodeBadges(state.lastResult);
     }
 
@@ -657,23 +1047,220 @@
 
   function drawGroundSymbol(c, selected) {
     const p = toPx(c.n1);
+    const rot = ((c.rotation || 0) % 360 + 360) % 360;
     const color = selected ? '#2563eb' : '#0f172a';
     const g = svgEl('g', { 'data-id': c.id, style: 'cursor:pointer' });
 
-    g.appendChild(svgEl('circle', { cx: p.x, cy: p.y + 8, r: 16, fill: 'transparent' }));
-    g.appendChild(svgEl('line', { x1: p.x, y1: p.y, x2: p.x, y2: p.y + 11, stroke: color, 'stroke-width': 2.5 }));
-    g.appendChild(svgEl('line', { x1: p.x - 11, y1: p.y + 11, x2: p.x + 11, y2: p.y + 11, stroke: color, 'stroke-width': 2.5 }));
-    g.appendChild(svgEl('line', { x1: p.x - 7, y1: p.y + 16, x2: p.x + 7, y2: p.y + 16, stroke: color, 'stroke-width': 2.2 }));
-    g.appendChild(svgEl('line', { x1: p.x - 3, y1: p.y + 21, x2: p.x + 3, y2: p.y + 21, stroke: color, 'stroke-width': 2 }));
+    const body = svgEl('g', { transform: `translate(${p.x},${p.y}) rotate(${rot})` });
+    body.appendChild(svgEl('circle', { cx: 0, cy: 8, r: 16, fill: 'transparent' }));
+    body.appendChild(svgEl('line', { x1: 0, y1: 0, x2: 0, y2: 11, stroke: color, 'stroke-width': 2.5 }));
+    body.appendChild(svgEl('line', { x1: -11, y1: 11, x2: 11, y2: 11, stroke: color, 'stroke-width': 2.5 }));
+    body.appendChild(svgEl('line', { x1: -7, y1: 16, x2: 7, y2: 16, stroke: color, 'stroke-width': 2.2 }));
+    body.appendChild(svgEl('line', { x1: -3, y1: 21, x2: 3, y2: 21, stroke: color, 'stroke-width': 2 }));
+    g.appendChild(body);
+
+    // Keep "0 V" label upright outside the rotated ground bars
+    let lx = p.x;
+    let ly = p.y + 33;
+    if (rot === 90) {
+      lx = p.x - 32;
+      ly = p.y + 3.5;
+    } else if (rot === 180) {
+      lx = p.x;
+      ly = p.y - 26;
+    } else if (rot === 270) {
+      lx = p.x + 32;
+      ly = p.y + 3.5;
+    }
 
     const txt = svgEl('text', {
-      x: p.x, y: p.y + 33, 'text-anchor': 'middle',
+      x: lx, y: ly, 'text-anchor': 'middle',
       fill: color, 'font-size': 10.5, 'font-weight': 700, 'font-family': 'var(--mono)'
     });
     txt.textContent = '0 V';
     g.appendChild(txt);
 
     componentLayer.appendChild(g);
+  }
+
+  function formatLiveCurrent(amps) {
+    if (!Number.isFinite(amps) || Math.abs(amps) < 1e-12) return '0 mA';
+    return Solver.formatCurrent(amps);
+  }
+
+  function dotSpeedFromCurrent(amps) {
+    const mA = Math.abs(amps) * 1000;
+    if (mA < 1e-9) return 0;
+    return Math.min(200, Math.max(10, Math.pow(mA, 0.72) * 13));
+  }
+
+  function computeWireSegmentCurrent(wireSeg, netComponents, termToNode, branchById) {
+    const targetNode = termToNode[wireSeg.n1];
+    if (!targetNode) return null;
+
+    // Build adjacency list of zero-ohm edges (wires + closed switches) inside this node excluding wireSeg
+    const adj = new Map();
+    for (const c of netComponents) {
+      if (c.id === wireSeg.id) continue;
+      if (c.type !== 'wire' && !(c.type === 'switch' && c.closed)) continue;
+      if (termToNode[c.n1] !== targetNode) continue;
+      if (!adj.has(c.n1)) adj.set(c.n1, []);
+      if (!adj.has(c.n2)) adj.set(c.n2, []);
+      adj.get(c.n1).push(c.n2);
+      adj.get(c.n2).push(c.n1);
+    }
+
+    // BFS from wireSeg.n1 without using wireSeg
+    const side1 = new Set([wireSeg.n1]);
+    const queue = [wireSeg.n1];
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      for (const nxt of adj.get(cur) || []) {
+        if (!side1.has(nxt)) {
+          side1.add(nxt);
+          queue.push(nxt);
+        }
+      }
+    }
+
+    // If wireSeg is in a parallel zero-ohm loop, current division is indeterminate
+    if (side1.has(wireSeg.n2)) return null;
+
+    // Sum active branch currents leaving side1 (signed n1 -> n2)
+    let netLeaving = 0;
+    for (const br of branchById.values()) {
+      let i12 = 0;
+      if (br.type === 'resistor') {
+        i12 = br.signedCurrent || 0;
+      } else if (br.type === 'voltage_source') {
+        i12 = br.mnaCurrent || 0;
+      } else {
+        continue;
+      }
+      if (side1.has(br.n1)) netLeaving += i12;
+      if (side1.has(br.n2)) netLeaving -= i12;
+    }
+
+    return Math.abs(netLeaving) < 1e-13 ? 0 : -netLeaving;
+  }
+
+  function updateAnimationSegments(res, netlist) {
+    const prevOffsets = new Map();
+    for (const seg of state.animSegments) {
+      prevOffsets.set(seg.id, seg.offset);
+    }
+
+    const nextSegments = [];
+    if (res && res.ok && netlist && Array.isArray(netlist.components)) {
+      const branchById = new Map();
+      for (const b of res.branches) {
+        branchById.set(b.id, b);
+      }
+
+      const addSeg = (id, n1Key, n2Key, forward, amps, skipCenterRadius) => {
+        const mag = Math.abs(amps);
+        if (mag <= 1e-12) return;
+        const p1 = toPx(n1Key);
+        const p2 = toPx(n2Key);
+        const x1 = forward ? p1.x : p2.x;
+        const y1 = forward ? p1.y : p2.y;
+        const x2 = forward ? p2.x : p1.x;
+        const y2 = forward ? p2.y : p1.y;
+        const len = Math.hypot(x2 - x1, y2 - y1);
+        if (len < 12) return;
+        nextSegments.push({
+          id,
+          x1,
+          y1,
+          x2,
+          y2,
+          len,
+          current: mag,
+          speed: dotSpeedFromCurrent(mag),
+          offset: prevOffsets.get(id) || 0,
+          skipCenterRadius: skipCenterRadius || 0
+        });
+      };
+
+      // Active 2-terminal branches (resistors, voltage sources, closed switches)
+      for (const br of res.branches) {
+        if (br.currentMagnitude === null || br.currentMagnitude <= 1e-12) continue;
+        let forward = true;
+        let skipR = 0;
+        if (br.type === 'resistor') {
+          forward = br.signedCurrent >= 0;
+        } else if (br.type === 'voltage_source') {
+          forward = br.deliveredCurrent < 0;
+          skipR = 16;
+        } else if (br.type === 'switch') {
+          forward = br.signedCurrent >= 0;
+        }
+        addSeg(br.id, br.n1, br.n2, forward, br.currentMagnitude, skipR);
+      }
+
+      // Split wire segments (exact cut-edge current from KCL)
+      for (const w of netlist.components) {
+        if (w.type !== 'wire') continue;
+        const iw = computeWireSegmentCurrent(w, netlist.components, res.terminalToNode, branchById);
+        if (iw === null || Math.abs(iw) <= 1e-12) continue;
+        addSeg(w.id, w.n1, w.n2, iw >= 0, Math.abs(iw), 0);
+      }
+    }
+
+    state.animSegments = nextSegments;
+    renderCurrentDotsFrame(0);
+
+    if (nextSegments.length > 0 && state.animRafId === null) {
+      state.lastAnimTime = performance.now();
+      state.animRafId = requestAnimationFrame(stepCurrentAnimation);
+    } else if (nextSegments.length === 0 && state.animRafId !== null) {
+      cancelAnimationFrame(state.animRafId);
+      state.animRafId = null;
+      currentDotsLayer.innerHTML = '';
+    }
+  }
+
+  function renderCurrentDotsFrame(dt) {
+    if (!currentDotsLayer) return;
+    currentDotsLayer.innerHTML = '';
+    const SPACING = 28;
+
+    for (const seg of state.animSegments) {
+      seg.offset = (seg.offset + seg.speed * dt) % SPACING;
+      const ux = (seg.x2 - seg.x1) / seg.len;
+      const uy = (seg.y2 - seg.y1) / seg.len;
+      const midX = (seg.x1 + seg.x2) / 2;
+      const midY = (seg.y1 + seg.y2) / 2;
+
+      for (let d = seg.offset; d < seg.len - 2; d += SPACING) {
+        const px = seg.x1 + ux * d;
+        const py = seg.y1 + uy * d;
+        if (seg.skipCenterRadius > 0 && Math.hypot(px - midX, py - midY) < seg.skipCenterRadius) {
+          continue;
+        }
+        currentDotsLayer.appendChild(
+          svgEl('circle', {
+            cx: px.toFixed(1),
+            cy: py.toFixed(1),
+            r: 3.1,
+            fill: '#10b981',
+            stroke: '#ffffff',
+            'stroke-width': 1
+          })
+        );
+      }
+    }
+  }
+
+  function stepCurrentAnimation(now) {
+    if (state.animSegments.length === 0) {
+      state.animRafId = null;
+      return;
+    }
+    const dt = Math.min(0.05, Math.max(0, (now - state.lastAnimTime) / 1000));
+    state.lastAnimTime = now;
+    renderCurrentDotsFrame(dt);
+    state.animRafId = requestAnimationFrame(stepCurrentAnimation);
   }
 
   function drawTwoPinSymbol(c, selected, br) {
@@ -783,17 +1370,28 @@
     lbl.textContent = `${c.label}: ${specStr}`;
     g.appendChild(lbl);
 
-    // Current arrow + magnitude on the opposite side when solved
-    if (br && br.currentMagnitude !== null && br.currentMagnitude > 1e-12) {
-      let forward = true; // n1 -> n2
+    // Live V/I readout pill + current arrow on the opposite side when solved
+    const hideLive = Boolean(hideLiveLabelsToggle && hideLiveLabelsToggle.checked);
+    if (br && state.lastResult && state.lastResult.ok && !hideLive) {
+      const hasCurrent = br.currentMagnitude !== null && br.currentMagnitude > 1e-12;
+      let vMag = 0;
       if (br.type === 'resistor') {
-        forward = br.signedCurrent >= 0;
+        vMag = Math.abs(br.voltageDrop || 0);
       } else if (br.type === 'voltage_source') {
-        // deliveredCurrent > 0 means current leaves (+) = n1 (i.e. n2 -> n1 inside source)
-        forward = br.deliveredCurrent < 0;
+        vMag = Math.abs(br.voltage || 0);
       } else if (br.type === 'switch') {
-        forward = br.signedCurrent >= 0;
+        if (!br.closed) {
+          const v1 = state.lastResult.nodeVoltages[br.fromNode] || 0;
+          const v2 = state.lastResult.nodeVoltages[br.toNode] || 0;
+          vMag = Math.abs(v1 - v2);
+        } else {
+          vMag = 0;
+        }
       }
+
+      const vText = Solver.formatVoltage(vMag);
+      const iText = br.currentMagnitude === null ? '0 Ω loop' : formatLiveCurrent(br.currentMagnitude);
+      const viText = `${vText} | ${iText}`;
 
       const curDist = c.type === 'voltage_source' ? -25 : -19;
       const ux = dx / len;
@@ -801,28 +1399,61 @@
       const cx = midX + nx * curDist;
       const cy = midY + ny * curDist;
 
-      const arrowHalf = 11;
-      const ax1 = cx - (forward ? ux : -ux) * arrowHalf;
-      const ay1 = cy - (forward ? uy : -uy) * arrowHalf;
-      const ax2 = cx + (forward ? ux : -ux) * arrowHalf;
-      const ay2 = cy + (forward ? uy : -uy) * arrowHalf;
+      if (hasCurrent) {
+        let forward = true; // n1 -> n2
+        if (br.type === 'resistor') {
+          forward = br.signedCurrent >= 0;
+        } else if (br.type === 'voltage_source') {
+          forward = br.deliveredCurrent < 0;
+        } else if (br.type === 'switch') {
+          forward = br.signedCurrent >= 0;
+        }
 
-      overlayLayer.appendChild(
-        svgEl('line', {
-          x1: ax1, y1: ay1, x2: ax2, y2: ay2,
-          stroke: '#059669', 'stroke-width': 2,
-          'marker-end': 'url(#arrowCurrent)'
+        const arrowHalf = 11;
+        const ax1 = cx - (forward ? ux : -ux) * arrowHalf;
+        const ay1 = cy - (forward ? uy : -uy) * arrowHalf;
+        const ax2 = cx + (forward ? ux : -ux) * arrowHalf;
+        const ay2 = cy + (forward ? uy : -uy) * arrowHalf;
+
+        overlayLayer.appendChild(
+          svgEl('line', {
+            x1: ax1, y1: ay1, x2: ax2, y2: ay2,
+            stroke: '#059669', 'stroke-width': 2,
+            'marker-end': 'url(#arrowCurrent)'
+          })
+        );
+      }
+
+      const pillW = Math.max(54, viText.length * 6.2 + 12);
+      const pillH = 16;
+      const halfExtent = Math.abs(nx) * (pillW / 2) + Math.abs(ny) * (pillH / 2);
+      const arrowClear = hasCurrent ? 12 : 2;
+      const pillDist = Math.abs(curDist) + arrowClear + halfExtent;
+      const rawTx = midX - nx * pillDist;
+      const rawTy = midY - ny * pillDist;
+      const tx = Math.min(800 - pillW / 2 - 4, Math.max(pillW / 2 + 4, rawTx));
+      const ty = Math.min(500 - pillH / 2 - 4, Math.max(pillH / 2 + 4, rawTy));
+      const isOpen = br.type === 'switch' && !br.closed;
+      const pillFill = isOpen ? '#fffbeb' : hasCurrent ? '#ecfdf5' : '#f8fafc';
+      const pillStroke = isOpen ? '#fcd34d' : hasCurrent ? '#6ee7b7' : '#cbd5e1';
+      const textFill = isOpen ? '#92400e' : hasCurrent ? '#065f46' : '#475569';
+
+      const pill = svgEl('g', { style: 'pointer-events:none' });
+      pill.appendChild(
+        svgEl('rect', {
+          x: tx - pillW / 2, y: ty - pillH / 2,
+          width: pillW, height: pillH, rx: 4,
+          fill: pillFill, stroke: pillStroke, 'stroke-width': 1, opacity: 0.95
         })
       );
-
       const curTxt = svgEl('text', {
-        x: cx + nx * (curDist < 0 ? -11 : 11),
-        y: cy + ny * (curDist < 0 ? -11 : 11) + 3,
+        x: tx, y: ty + 3.5,
         'text-anchor': 'middle',
-        fill: '#047857', 'font-size': 10.5, 'font-weight': 700, 'font-family': 'var(--mono)'
+        fill: textFill, 'font-size': 10, 'font-weight': 700, 'font-family': 'var(--mono)'
       });
-      curTxt.textContent = Solver.formatCurrent(br.currentMagnitude);
-      overlayLayer.appendChild(curTxt);
+      curTxt.textContent = viText;
+      pill.appendChild(curTxt);
+      overlayLayer.appendChild(pill);
     }
 
     componentLayer.appendChild(g);
@@ -862,7 +1493,7 @@
 
   function renderPreview() {
     previewLayer.innerHTML = '';
-    if (state.hoverGrid && state.activeTool !== 'select' && state.activeTool !== 'delete') {
+    if (state.hoverGrid && state.activeTool !== 'select' && state.activeTool !== 'delete' && state.activeTool !== 'rotate') {
       const hp = toPx(state.hoverGrid);
       previewLayer.appendChild(
         svgEl('circle', {
@@ -905,6 +1536,7 @@
     });
 
     svg.classList.toggle('mode-select', tool === 'select');
+    svg.classList.toggle('mode-rotate', tool === 'rotate');
 
     const hints = {
       select: 'Click a component to inspect or edit. Click a switch to toggle Open/Closed.',
@@ -913,6 +1545,7 @@
       resistor: 'Click start node and end node (or drag) to place a Resistor.',
       switch: 'Click start node and end node (or drag) to place a Switch.',
       ground: 'Click any grid node to place a 0 V Ground reference.',
+      rotate: 'Click any component or wire to rotate it 90° clockwise (or press R with a part selected).',
       delete: 'Click any component or wire on the grid to delete it.'
     };
     toolHint.textContent = hints[tool] || '';
@@ -944,8 +1577,14 @@
       return;
     }
 
+    if (state.activeTool === 'rotate') {
+      if (compId) rotateComponent(compId, evt.shiftKey ? -1 : 1);
+      return;
+    }
+
     if (state.activeTool === 'select') {
       if (compId) {
+        if (state.selectedId !== compId) state.rotatePivot = null;
         const comp = state.components.find((c) => c.id === compId);
         if (comp && comp.type === 'switch') {
           comp.closed = !comp.closed;
@@ -961,6 +1600,7 @@
         }
       } else {
         state.selectedId = null;
+        state.rotatePivot = null;
         updateInspector();
         renderSchematic();
       }
@@ -1026,6 +1666,12 @@
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       deleteComponent(state.selectedId);
     }
+    if ((evt.key === 'r' || evt.key === 'R') && !evt.ctrlKey && !evt.metaKey && !evt.altKey && state.selectedId) {
+      const tag = document.activeElement && document.activeElement.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      evt.preventDefault();
+      rotateComponent(state.selectedId, evt.shiftKey ? -1 : 1);
+    }
   });
 
   // --------------------------------------------------------------------------
@@ -1069,8 +1715,11 @@
       propValueHelp.textContent = 'Positive at (+), negative at (−). E.g. 12, -5, 500m';
     } else if (comp.type === 'switch') {
       propSwitchRow.classList.remove('hidden');
-      propToggleSwitchBtn.textContent = comp.closed ? 'Closed (0 Ω Short)' : 'Open (Disconnected)';
+      propToggleSwitchBtn.textContent = comp.closed
+        ? 'Closed (0 Ω) — Click to Open'
+        : 'Open (0 mA) — Click to Close';
     }
+    updateQuickSwitchButton();
   }
 
   inspectorForm.addEventListener('submit', (evt) => {
@@ -1115,6 +1764,20 @@
     onCircuitChanged();
   });
 
+  if (quickFlipSwitchBtn) {
+    quickFlipSwitchBtn.addEventListener('click', () => {
+      const sw = getTargetSwitch();
+      if (!sw) return;
+      sw.closed = !sw.closed;
+      state.selectedId = sw.id;
+      onCircuitChanged();
+    });
+  }
+
+  propRotateBtn.addEventListener('click', (evt) => {
+    if (state.selectedId) rotateComponent(state.selectedId, evt.shiftKey ? -1 : 1);
+  });
+
   propFlipBtn.addEventListener('click', () => {
     const comp = state.components.find((c) => c.id === state.selectedId);
     if (!comp || !comp.n2) return;
@@ -1157,7 +1820,10 @@
     state.components = preset.components.map((c) => ({ ...c }));
     state.selectedId = null;
     state.pendingStart = null;
+    state.rotatePivot = null;
+    state.rotateAnchors = {};
     updateInspector();
+    updateQuickSwitchButton();
     runSolver();
   }
 
@@ -1173,8 +1839,13 @@
     state.components = [];
     state.selectedId = null;
     state.pendingStart = null;
+    state.rotatePivot = null;
+    state.rotateAnchors = {};
+    state.lastNetlist = null;
     state.lastResult = null;
+    updateAnimationSegments(null, null);
     updateInspector();
+    updateQuickSwitchButton();
     clearResultsView();
     renderSchematic();
     canvasStatusText.textContent = 'Canvas cleared • Place components to begin';
@@ -1239,6 +1910,244 @@
 
   runTestsBtn.addEventListener('click', executeTestSuiteUI);
   runTestsInsideBtn.addEventListener('click', executeTestSuiteUI);
+
+  // --------------------------------------------------------------------------
+  // Check My Answer (Interactive Hand-Calculation Verifier)
+  // --------------------------------------------------------------------------
+  function parseAnswerValue(raw, expectedUnit) {
+    if (typeof raw !== 'string') return NaN;
+    let s = raw.trim();
+    if (!s) return NaN;
+
+    // Strip optional trailing unit matching expected base unit (V, A, W)
+    const unitRegex = expectedUnit === 'V'
+      ? /volts?|v$/i
+      : expectedUnit === 'A'
+        ? /amps?|amperes?|a$/i
+        : /watts?|w$/i;
+    s = s.replace(unitRegex, '').trim();
+
+    const mults = {
+      '': 1,
+      n: 1e-9,
+      u: 1e-6,
+      'µ': 1e-6,
+      m: 1e-3,
+      k: 1e3,
+      K: 1e3,
+      M: 1e6,
+      G: 1e9
+    };
+
+    const match = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*([nuµmkKMG]?)$/.exec(s);
+    if (!match) return NaN;
+    const num = parseFloat(match[1]);
+    const mult = mults[match[2] || ''];
+    return mult !== undefined ? num * mult : NaN;
+  }
+
+  function formatTargetValue(val, unit) {
+    if (unit === 'A' && Math.abs(val) < 1e-12) return '0 mA';
+    return Solver.formatSI(val, unit, 4);
+  }
+
+  function updateCheckUnitHint() {
+    if (!checkUnitHint || !checkTargetSelect) return;
+    const target = state.checkTargets.find((t) => t.key === checkTargetSelect.value);
+    if (!target) {
+      checkUnitHint.textContent = 'Solve a valid circuit first to select a target.';
+      return;
+    }
+    const examples = {
+      V: 'e.g. 6 V, 500 mV, 0',
+      A: 'e.g. 6 mA, 0.006 A, 10 µA, 0',
+      W: 'e.g. 36 mW, 0.036 W, 0'
+    };
+    checkUnitHint.textContent = `${target.label} (${target.unit}): ${examples[target.unit] || ''}`;
+  }
+
+  function refreshCheckTargets(res) {
+    if (!checkTargetSelect) return;
+    const prevKey = checkTargetSelect.value;
+    const targets = [];
+
+    if (res && res.ok) {
+      for (const node of res.nodes) {
+        if (node.isGround) continue;
+        targets.push({
+          key: `node:${node.id}`,
+          label: `V(${node.id}) — Node Voltage`,
+          shortLabel: `V(${node.id})`,
+          unit: 'V',
+          value: node.voltage
+        });
+      }
+      for (const br of res.branches) {
+        if (br.currentMagnitude !== null) {
+          targets.push({
+            key: `cur:${br.id}`,
+            label: `I(${br.label}) — Current`,
+            shortLabel: `I(${br.label})`,
+            unit: 'A',
+            value: br.currentMagnitude
+          });
+        }
+        if (br.type === 'resistor' || br.type === 'voltage_source') {
+          targets.push({
+            key: `pwr:${br.id}`,
+            label: `P(${br.label}) — Power`,
+            shortLabel: `P(${br.label})`,
+            unit: 'W',
+            value: br.power
+          });
+        }
+      }
+    }
+
+    state.checkTargets = targets;
+    checkTargetSelect.innerHTML = '';
+
+    if (targets.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '(Solve a valid circuit first)';
+      checkTargetSelect.appendChild(opt);
+      updateCheckUnitHint();
+      return;
+    }
+
+    for (const t of targets) {
+      const opt = document.createElement('option');
+      opt.value = t.key;
+      opt.textContent = t.label;
+      checkTargetSelect.appendChild(opt);
+    }
+
+    if (targets.some((t) => t.key === prevKey)) {
+      checkTargetSelect.value = prevKey;
+    }
+    updateCheckUnitHint();
+  }
+
+  function renderCheckHistory() {
+    if (!checkHistoryList || !checkScoreBadge) return;
+    checkScoreBadge.textContent = `${state.checkCorrect}/${state.checkTotal}`;
+    checkScoreBadge.classList.remove('badge-neutral', 'badge-pass', 'badge-fail');
+    if (state.checkTotal === 0) {
+      checkScoreBadge.classList.add('badge-neutral');
+      checkHistoryList.innerHTML = '<p class="muted-note">Select a voltage, current, or power above and enter your hand-calculated result.</p>';
+      return;
+    }
+    checkScoreBadge.classList.add(state.checkCorrect === state.checkTotal ? 'badge-pass' : 'badge-fail');
+
+    checkHistoryList.innerHTML = '';
+    for (const entry of state.checkHistory.slice(0, 8)) {
+      const div = document.createElement('div');
+      div.className = `test-item ${entry.pass ? 'pass' : 'fail'}`;
+      div.innerHTML = `
+        <div class="test-item-head">
+          <span>${escapeHtml(entry.shortLabel)}</span>
+          <span>${entry.pass ? 'PASS' : 'MISS'}</span>
+        </div>
+        <div class="test-item-detail">${escapeHtml(entry.detail)}</div>
+      `;
+      checkHistoryList.appendChild(div);
+    }
+  }
+
+  function showCheckFeedback(kind, text) {
+    if (!checkFeedback) return;
+    checkFeedback.classList.remove('hidden', 'is-pass', 'is-fail', 'is-info');
+    checkFeedback.classList.add(kind === 'pass' ? 'is-pass' : kind === 'fail' ? 'is-fail' : 'is-info');
+    checkFeedback.textContent = text;
+  }
+
+  if (hideLiveLabelsToggle) {
+    hideLiveLabelsToggle.addEventListener('change', () => renderSchematic());
+  }
+
+  if (checkTargetSelect) {
+    checkTargetSelect.addEventListener('change', () => {
+      updateCheckUnitHint();
+      if (checkFeedback) checkFeedback.classList.add('hidden');
+    });
+  }
+
+  if (checkAnswerForm) {
+    checkAnswerForm.addEventListener('submit', (evt) => {
+      evt.preventDefault();
+      const target = state.checkTargets.find((t) => t.key === checkTargetSelect.value);
+      if (!target) {
+        showCheckFeedback('info', 'Solve a valid circuit first before checking an answer.');
+        return;
+      }
+
+      const entered = parseAnswerValue(checkAnswerInput.value, target.unit);
+      if (!Number.isFinite(entered)) {
+        showCheckFeedback('fail', `Could not parse "${checkAnswerInput.value}". Enter a number with optional SI prefix (e.g., 6 mA, 6 V, 36 mW).`);
+        return;
+      }
+
+      const expected = target.value;
+      const absErr = Math.abs(entered - expected);
+      const tol = Math.max(1e-6, 0.01 * Math.abs(expected));
+      const pass = absErr <= tol;
+
+      state.checkTotal++;
+      if (pass) state.checkCorrect++;
+
+      const enteredStr = formatTargetValue(entered, target.unit);
+      const expectedStr = formatTargetValue(expected, target.unit);
+      const pctErr = Math.abs(expected) > 1e-12 ? (absErr / Math.abs(expected)) * 100 : (absErr > 0 ? 100 : 0);
+
+      let msg;
+      if (pass) {
+        msg = `Correct! ${target.shortLabel} = ${enteredStr} matches the MNA solution (${expectedStr}, error ${pctErr.toFixed(2)}%).`;
+      } else {
+        const dir = entered > expected ? 'too high' : 'too low';
+        let unitHint = '';
+        if (Math.abs(expected) > 1e-12) {
+          const ratio = Math.abs(entered / expected);
+          if (Math.abs(ratio - 1000) < 10 || Math.abs(ratio - 0.001) < 0.0001) {
+            unitHint = ' Hint: off by ×1000 — check your unit prefix (m, k, µ).';
+          }
+        }
+        msg = `Not quite — ${enteredStr} is ${dir} (error ${pctErr.toFixed(1)}%).${unitHint}`;
+      }
+
+      showCheckFeedback(pass ? 'pass' : 'fail', msg);
+      state.checkHistory.unshift({
+        shortLabel: target.shortLabel,
+        pass,
+        detail: pass
+          ? `Entered ${enteredStr} ≈ ${expectedStr}`
+          : `Entered ${enteredStr} (expected ${expectedStr})`
+      });
+      renderCheckHistory();
+    });
+  }
+
+  if (checkNextBtn) {
+    checkNextBtn.addEventListener('click', () => {
+      if (state.checkTargets.length === 0) return;
+      const idx = state.checkTargets.findIndex((t) => t.key === checkTargetSelect.value);
+      const nextIdx = (idx + 1) % state.checkTargets.length;
+      checkTargetSelect.value = state.checkTargets[nextIdx].key;
+      checkAnswerInput.value = '';
+      if (checkFeedback) checkFeedback.classList.add('hidden');
+      updateCheckUnitHint();
+      checkAnswerInput.focus();
+    });
+  }
+
+  if (checkRevealBtn) {
+    checkRevealBtn.addEventListener('click', () => {
+      const target = state.checkTargets.find((t) => t.key === checkTargetSelect.value);
+      if (!target) return;
+      const exactStr = formatTargetValue(target.value, target.unit);
+      showCheckFeedback('info', `Exact MNA solution: ${target.shortLabel} = ${exactStr} (${target.value.toPrecision(5)} ${target.unit}).`);
+    });
+  }
 
   function escapeHtml(str) {
     return String(str)

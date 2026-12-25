@@ -42,7 +42,7 @@
   </header>
 
   <main class="workspace">
-    <!-- Left Toolbar: Component Palette & Selected Component Inspector -->
+    <!-- Left Toolbar: Component Palette -->
     <aside class="sidebar-left">
       <section class="panel-card">
         <h2>Components</h2>
@@ -71,6 +71,10 @@
             <span class="tool-icon">&#9178;</span>
             <span class="tool-label">Ground (0V)</span>
           </button>
+          <button class="tool-btn" data-tool="rotate" title="Click any component or wire to rotate 90° clockwise (R)">
+            <span class="tool-icon">&#8635;</span>
+            <span class="tool-label">Rotate 90&deg;</span>
+          </button>
           <button class="tool-btn tool-danger" data-tool="delete" title="Click any component or wire to delete">
             <span class="tool-icon">&#10005;</span>
             <span class="tool-label">Delete</span>
@@ -81,7 +85,56 @@
           Click a component to inspect or edit. Click a switch to toggle Open/Closed.
         </div>
       </section>
+    </aside>
 
+    <!-- Center: Interactive Schematic Grid -->
+    <section class="canvas-stage">
+      <div class="canvas-toolbar">
+        <span id="canvasStatusText">Grid: 16 &times; 10 nodes &bull; Ready</span>
+        <div class="canvas-toolbar-right">
+          <button type="button" id="quickFlipSwitchBtn" class="btn btn-secondary btn-sm switch-quick-btn hidden" title="Toggle switch Open/Closed live while running">
+            SW1: CLOSED
+          </button>
+          <div class="legend-pills">
+            <span class="legend-pill"><i class="dot dot-gnd"></i>GND (0 V)</span>
+            <span class="legend-pill"><i class="dot dot-node"></i>Solved Node</span>
+            <span class="legend-pill"><i class="dot dot-cur"></i>Current Flow</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="errorBanner" class="error-banner hidden" role="alert">
+        <div class="error-banner-head">
+          <span class="error-code-badge" id="errorCodeBadge">ERROR</span>
+          <strong id="errorTitle">Circuit Error</strong>
+        </div>
+        <p id="errorMessage"></p>
+      </div>
+
+      <div id="warningBanner" class="warning-banner hidden" role="status">
+        <strong>Notice:</strong> <span id="warningText"></span>
+      </div>
+
+      <div class="svg-wrapper">
+        <svg id="schematicSvg" viewBox="0 0 800 500" preserveAspectRatio="xMidYMid meet" aria-label="Interactive DC Schematic Grid">
+          <defs>
+            <marker id="arrowCurrent" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669" />
+            </marker>
+          </defs>
+          <g id="gridLayer"></g>
+          <g id="wireLayer"></g>
+          <g id="componentLayer"></g>
+          <g id="currentDotsLayer" style="pointer-events:none"></g>
+          <g id="overlayLayer"></g>
+          <g id="previewLayer"></g>
+          <g id="hitLayer"></g>
+        </svg>
+      </div>
+    </section>
+
+    <!-- Right Panel: Inspector, Analysis Results, MNA Matrix, Test Suite, Check Answer & Quick Guide -->
+    <aside class="sidebar-right">
       <section class="panel-card" id="inspectorCard">
         <h2>Inspector</h2>
         <div id="inspectorEmpty" class="muted-note">
@@ -109,6 +162,9 @@
           </div>
           <div class="inspector-actions">
             <button type="submit" id="propApplyBtn" class="btn btn-primary btn-sm">Apply</button>
+            <button type="button" id="propRotateBtn" class="btn btn-secondary btn-sm" title="Rotate 90° clockwise (R) • Shift+R for counter-clockwise">
+              &#8635; Rotate 90&deg;
+            </button>
             <button type="button" id="propFlipBtn" class="btn btn-secondary btn-sm" title="Reverse terminals (+ / -)">
               Flip Polarity
             </button>
@@ -118,63 +174,12 @@
         </form>
       </section>
 
-      <section class="panel-card shortcuts-card">
-        <h2>Quick Guide</h2>
-        <ul class="mini-list">
-          <li><strong>Place 2-pin part:</strong> Click start node, then end node (or drag).</li>
-          <li><strong>Cancel drawing:</strong> Press <kbd>Esc</kbd> or right-click.</li>
-          <li><strong>Switch:</strong> Click in Select mode to toggle Open / Closed.</li>
-          <li><strong>Delete key:</strong> Removes selected component.</li>
-        </ul>
-      </section>
-    </aside>
-
-    <!-- Center: Interactive Schematic Grid -->
-    <section class="canvas-stage">
-      <div class="canvas-toolbar">
-        <span id="canvasStatusText">Grid: 16 &times; 10 nodes &bull; Ready</span>
-        <div class="legend-pills">
-          <span class="legend-pill"><i class="dot dot-gnd"></i>GND (0 V)</span>
-          <span class="legend-pill"><i class="dot dot-node"></i>Solved Node</span>
-          <span class="legend-pill"><i class="dot dot-cur"></i>Current Flow</span>
-        </div>
-      </div>
-
-      <div id="errorBanner" class="error-banner hidden" role="alert">
-        <div class="error-banner-head">
-          <span class="error-code-badge" id="errorCodeBadge">ERROR</span>
-          <strong id="errorTitle">Circuit Error</strong>
-        </div>
-        <p id="errorMessage"></p>
-      </div>
-
-      <div id="warningBanner" class="warning-banner hidden" role="status">
-        <strong>Notice:</strong> <span id="warningText"></span>
-      </div>
-
-      <div class="svg-wrapper">
-        <svg id="schematicSvg" viewBox="0 0 800 500" preserveAspectRatio="xMidYMid meet" aria-label="Interactive DC Schematic Grid">
-          <defs>
-            <marker id="arrowCurrent" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-              <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669" />
-            </marker>
-          </defs>
-          <g id="gridLayer"></g>
-          <g id="wireLayer"></g>
-          <g id="componentLayer"></g>
-          <g id="overlayLayer"></g>
-          <g id="previewLayer"></g>
-          <g id="hitLayer"></g>
-        </svg>
-      </div>
-    </section>
-
-    <!-- Right Panel: Analysis Results, MNA Matrix, Test Suite -->
-    <aside class="sidebar-right">
+      <section class="panel-tabs-card">
       <div class="tabs-bar" role="tablist">
         <button class="tab-btn active" data-tab="resultsTab" role="tab">Results</button>
-        <button class="tab-btn" data-tab="matrixTab" role="tab">MNA Matrix (G&middot;x=z)</button>
-        <button class="tab-btn" data-tab="testsTab" role="tab">Test Suite <span id="testBadge" class="badge-pill hidden"></span></button>
+        <button class="tab-btn" data-tab="matrixTab" role="tab" title="MNA Matrix (G·x=z)">MNA Matrix</button>
+        <button class="tab-btn" data-tab="testsTab" role="tab" title="Built-in Verification Test Suite">Tests <span id="testBadge" class="badge-pill hidden"></span></button>
+        <button class="tab-btn" data-tab="checkTab" role="tab" title="Check your hand-calculated answers">Check Answer</button>
       </div>
 
       <!-- Tab 1: Node Voltages & Branch Currents -->
@@ -266,6 +271,60 @@
           <pre id="testConsoleOutput" class="console-box">(Test output will appear here and in browser DevTools Console)</pre>
         </div>
       </div>
+
+      <!-- Tab 4: Check My Answer (Interactive Hand-Calculation Verifier) -->
+      <div id="checkTab" class="tab-pane">
+        <div class="tests-header">
+          <div>
+            <h3>Check My Answer</h3>
+            <p class="muted-note">Verify hand calculations against the live MNA solution (&plusmn;1% tolerance)</p>
+          </div>
+          <span id="checkScoreBadge" class="badge-pill badge-neutral">0/0</span>
+        </div>
+
+        <label class="practice-toggle">
+          <input type="checkbox" id="hideLiveLabelsToggle" />
+          <span>Hide live V/I labels &amp; node badges while practicing</span>
+        </label>
+
+        <form id="checkAnswerForm" class="check-form">
+          <div class="field-row">
+            <label for="checkTargetSelect">Target Quantity</label>
+            <select id="checkTargetSelect"></select>
+          </div>
+          <div class="field-row">
+            <label for="checkAnswerInput">Your Answer</label>
+            <input type="text" id="checkAnswerInput" placeholder="e.g. 6 mA, 6 V, 36 mW" autocomplete="off" />
+            <small id="checkUnitHint" class="field-help">Supports SI prefixes: &micro;, m, k, M (e.g. 6 mA or 0.006 A)</small>
+          </div>
+          <div class="inspector-actions">
+            <button type="submit" id="checkSubmitBtn" class="btn btn-primary btn-sm">Check Answer</button>
+            <button type="button" id="checkNextBtn" class="btn btn-secondary btn-sm">Next</button>
+            <button type="button" id="checkRevealBtn" class="btn btn-secondary btn-sm">Reveal</button>
+          </div>
+        </form>
+
+        <div id="checkFeedback" class="check-feedback hidden" role="status"></div>
+
+        <div class="result-section">
+          <h3>Recent Checks</h3>
+          <div id="checkHistoryList" class="test-results-list">
+            <p class="muted-note">Select a voltage, current, or power above and enter your hand-calculated result.</p>
+          </div>
+        </div>
+      </div>
+      </section>
+
+      <section class="panel-card shortcuts-card">
+        <h2>Quick Guide</h2>
+        <ul class="mini-list">
+          <li><strong>Place 2-pin part:</strong> Click start node, then end node (or drag).</li>
+          <li><strong>Cancel drawing:</strong> Press <kbd>Esc</kbd> or right-click.</li>
+          <li><strong>Switch:</strong> Click in Select mode to toggle Open / Closed.</li>
+          <li><strong>Rotate:</strong> Press <kbd>R</kbd> (<kbd>Shift+R</kbd> CCW) or click with Rotate tool.</li>
+          <li><strong>Delete key:</strong> Removes selected component.</li>
+        </ul>
+      </section>
     </aside>
   </main>
 
