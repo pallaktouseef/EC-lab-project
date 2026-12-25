@@ -1,7 +1,7 @@
 # DC Circuit Simulator — Modified Nodal Analysis (MNA)
 
 An interactive, browser-based DC circuit simulator built with plain **HTML, CSS, and JavaScript** (no frameworks or external dependencies). It solves arbitrary DC resistive circuits with ideal voltage sources, wires, switches, and ground using **Modified Nodal Analysis (MNA)** (`G · x = z`).
-
+ https://pallaktouseef.github.io/EC-lab-project/
 ## Features
 
 - **Interactive Schematic Editor (16 × 10 grid)**
